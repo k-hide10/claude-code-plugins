@@ -249,6 +249,34 @@ test('対象外のモデルでは判定せず、深さも変えない', async ($
   }
 })
 
+// 深さを変えるモデルと変えないモデル。日付つきの名前や [1m] つきの名前も、版を読み違えないことを確かめる
+for (const [model, isTarget] of [
+  ['claude-opus-5-6', true],
+  ['claude-opus-5-6[1m]', true],
+  ['claude-sonnet-5-6', true],
+  ['claude-fable-5-2', true],
+  ['claude-fable-5-1', true],
+  ['claude-opus-6', true],
+  ['claude-opus-5', false],
+  ['claude-opus-5-20260101', false],
+  ['claude-3-opus-20240229', false],
+  ['claude-haiku-5-5', false],
+] as const) {
+  test(`${model} では深さを${isTarget ? '変える' : '変えない'}`, async ($: any, on: any) => {
+    MODEL = model
+    try {
+      const seen: Seen[] = []
+      const s = spy()
+      engine(on, seen, { isAnswered: true, text: '簡単: 誤字の修正' }, s)
+      await runTurn($, 'ここの誤字を直して')
+      expect(seen[0]?.effort).toBe(isTarget ? 'medium' : 'max')
+      expect(s.judgeCalls).toBe(isTarget ? 1 : 0)
+    } finally {
+      MODEL = 'claude-opus-5-5'
+    }
+  })
+}
+
 test('記録は使う人のホームに書く', async ($: any, on: any) => {
   const seen: Seen[] = []
   const s = spy()

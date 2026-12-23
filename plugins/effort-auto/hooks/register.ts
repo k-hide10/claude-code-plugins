@@ -19,8 +19,21 @@ function label(effort: Usual | undefined): string {
 // 判定の記録はホームの ~/.claude/mod-data/ に置く（使う人ごとの場所。mod のフォルダの中だと再読み込みが起きる）
 const LOG_FILE = '.claude/mod-data/effort-auto.jsonl'
 
-// effort を変えてもキャッシュが残るモデル（公式 prompt-caching ドキュメント）。それ以外では深さを変えない
-const CACHE_SAFE_MODEL = /(opus|sonnet)-5-5|fable-5-1/
+// effort を変えてもキャッシュが残るモデルの、いちばん古い版（公式 prompt-caching ドキュメント）。これより古い版とほかのモデルでは深さを変えない
+const CACHE_SAFE_FROM: Record<string, [number, number]> = { opus: [5, 5], sonnet: [5, 5], fable: [5, 1] }
+
+function isCacheSafeModel(model: string): boolean {
+  // 版の数字は 2 桁まで。claude-opus-5-20260101 のような後ろの日付は版として読まない
+  const match = model.match(/(opus|sonnet|fable)-(\d{1,2})(?!\d)(?:-(\d{1,2})(?!\d))?/)
+  const from = CACHE_SAFE_FROM[match?.[1] ?? '']
+  if (!match || !from) {
+    return false
+  }
+  const [major, minor] = from
+  const version = Number(match[2])
+
+  return version > major || (version === major && Number(match[3] ?? 0) >= minor)
+}
 
 // 上のモデルでも、Bedrock、Google Cloud、ゲートウェイなどを経由するとキャッシュが作り直しになる。
 // その経路を選ぶ設定が入っていたら、判定も切り替えもしない
@@ -223,7 +236,7 @@ export const register: Register = on => {
 
       return next(e)
     }
-    if (!CACHE_SAFE_MODEL.test(await $.session.model())) {
+    if (!isCacheSafeModel(await $.session.model())) {
       pending = undefined
       $.ui.status(`考える深さ: ${label(usual)}のまま（このモデルは対象外）`)
 
@@ -300,7 +313,7 @@ export const register: Register = on => {
     }
     // 判定しないときに使われる深さを覚えて、表示に使う（Claude Code の設定で決まる）
     usual = e.effort ?? usual
-    if (active === undefined || !routeOk || !CACHE_SAFE_MODEL.test(e.model)) {
+    if (active === undefined || !routeOk || !isCacheSafeModel(e.model)) {
       return yield* next(e)
     }
     const effort = active.effort
