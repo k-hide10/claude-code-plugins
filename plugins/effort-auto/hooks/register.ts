@@ -18,6 +18,9 @@ function label(effort: Usual | undefined): string {
 
 // 判定の記録はホームの ~/.claude/mod-data/ に置く（使う人ごとの場所。mod のフォルダの中だと再読み込みが起きる）
 const LOG_FILE = '.claude/mod-data/effort-auto.jsonl'
+// $.fs.write は 4 MiB を超えると断られる。その手前（3MB）を超えたら、新しいほうの 2MB だけ残して古い行を落とす
+const LOG_MAX_BYTES = 3_000_000
+const LOG_KEEP_BYTES = 2_000_000
 
 // effort を変えてもキャッシュが残るモデルの、いちばん古い版（公式 prompt-caching ドキュメント）。これより古い版とほかのモデルでは深さを変えない
 const CACHE_SAFE_FROM: Record<string, [number, number]> = { opus: [5, 5], sonnet: [5, 5], fable: [5, 1] }
@@ -194,18 +197,28 @@ async function classify($: EngineInterface, text: string): Promise<Decision | st
   return why
 }
 
+// いまの記録を読む。大きくなりすぎていたら、新しい行だけを返す
+async function readLog($: EngineInterface, path: string): Promise<string> {
+  if (!(await $.fs.exists(path))) {
+    return ''
+  }
+  const { size } = await $.fs.stat(path)
+  if (size <= LOG_MAX_BYTES) {
+    return String(await $.fs.read(path))
+  }
+  const tail = String(await $.fs.read(path, { offset: size - LOG_KEEP_BYTES, length: LOG_KEEP_BYTES }))
+  // 途中から読んだ 1 行目は欠けているので捨てる
+  return tail.slice(tail.indexOf('\n') + 1)
+}
+
 async function appendLog($: EngineInterface, entry: Record<string, unknown>) {
   const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
   if (!home) {
     return
   }
   const path = `${home}/${LOG_FILE}`
-  let text = ''
-  try {
-    text = String(await $.fs.read(path))
-  } catch {
-    text = ''
-  }
+  // 読めなかったときは書かない（空から書き直すと、それまでの記録が消える）。失敗は呼び出し側が受ける
+  const text = await readLog($, path)
   await $.fs.write(path, `${text}${JSON.stringify(entry)}\n`)
 }
 

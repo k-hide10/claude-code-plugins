@@ -19,6 +19,10 @@ let MODEL = 'claude-opus-5-5'
 // 設定（環境変数）の値。経路の試験だけ差し替える
 let ENV: Record<string, string> = { HOME: '/home/tester' }
 
+// すでにある記録の中身（undefined はファイルなし）と、読めない状態。記録の試験だけ差し替える
+let LOG: string | undefined
+let LOG_BROKEN = false
+
 // 何も答えない層の代わりに、テストがエンジン側として答える
 // reply に並びを渡すと、判定のたびに順に返す（最後のものを繰り返す）
 function engine(on: any, seen: Seen[], replies: Reply | Reply[], s: Spy = spy()) {
@@ -43,7 +47,16 @@ function engine(on: any, seen: Seen[], replies: Reply | Reply[], s: Spy = spy())
   on('clock.now', () => ({ value: 1_000_000 }))
   on('session.model', () => ({ value: MODEL }))
   on('env.get', (_$: unknown, e: any) => ({ value: e.name in ENV ? ENV[e.name] : undefined }))
-  on('fs.read', () => ({ value: '' }))
+  on('fs.exists', () => ({ value: LOG !== undefined }))
+  on('fs.stat', () => ({ value: { kind: 'file', size: new TextEncoder().encode(LOG ?? '').length, mtimeMs: 0, isLink: false } }))
+  on('fs.read', (_$: unknown, e: any) => {
+    if (LOG_BROKEN) {
+      throw new Error('EIO')
+    }
+    const bytes = new TextEncoder().encode(LOG ?? '')
+    const from = e.offset ?? 0
+    return { value: new TextDecoder().decode(bytes.slice(from, from + (e.length ?? bytes.length))) }
+  })
   on('fs.write', (_$: unknown, e: any) => {
     s.writes.push(e.text)
     s.paths.push(e.path)
@@ -283,6 +296,53 @@ test('記録は使う人のホームに書く', async ($: any, on: any) => {
   engine(on, seen, { isAnswered: true, text: '普通: 文章の推敲' }, s)
   await runTurn($, 'この文章を読みやすくして')
   expect(s.paths.some(p => p === '/home/tester/.claude/mod-data/effort-auto.jsonl')).toBe(true)
+})
+
+// すでに記録がある状態で 1 回判定させ、書いた中身を返す
+async function writesWithLog($: any, on: any, log: string | undefined, isBroken = false): Promise<string[]> {
+  LOG = log
+  LOG_BROKEN = isBroken
+  try {
+    const seen: Seen[] = []
+    const s = spy()
+    engine(on, seen, { isAnswered: true, text: '簡単: 誤字の修正' }, s)
+    await runTurn($, 'ここの誤字を直して')
+    expect(seen[0].effort).toBe('medium')
+    return s.writes
+  } finally {
+    LOG = undefined
+    LOG_BROKEN = false
+  }
+}
+
+function logLines(count: number): string {
+  return Array.from({ length: count }, (_, i) => `${JSON.stringify({ n: i, reason: '誤字の修正'.repeat(60) })}\n`).join('')
+}
+
+test('記録が小さいうちは、前の記録を全部残して足す', async ($: any, on: any) => {
+  const log = logLines(3)
+  const [written] = await writesWithLog($, on, log)
+  expect(written.startsWith(log)).toBe(true)
+  expect(written.trimEnd().split('\n').length).toBe(4)
+})
+
+test('記録が上限に近づいたら、古い行から落として書き続ける', async ($: any, on: any) => {
+  const count = 4_500
+  const log = logLines(count)
+  expect(new TextEncoder().encode(log).length > 4_000_000).toBe(true)
+  const [written] = await writesWithLog($, on, log)
+  const size = new TextEncoder().encode(written).length
+  expect(size > 1_900_000 && size < 2_100_000).toBe(true)
+  // どの行も欠けていない。残ったのは新しいほうで、最後に今回の判定が入る
+  const rows = written.trimEnd().split('\n').map(line => JSON.parse(line))
+  expect(rows[0].n > 0).toBe(true)
+  expect(rows[rows.length - 2].n).toBe(count - 1)
+  expect(rows[rows.length - 1].level).toBe('簡単')
+})
+
+test('前の記録を読めないときは、上書きして消さない', async ($: any, on: any) => {
+  const writes = await writesWithLog($, on, logLines(3), true)
+  expect(writes.length).toBe(0)
 })
 
 // Bedrock や Google Cloud などの経路を選ぶ設定が入っていると、判定も切り替えもしない
